@@ -32,18 +32,62 @@ public class TwitterBrowserPostService {
 
     private static final Logger LOG = AppLogging.get(TwitterBrowserPostService.class);
     private static final String COMPOSE_URL = "https://x.com/compose/post";
-    private static final String TEXTAREA_SELECTOR = "div[data-testid^=\"tweetTextarea_\"]";
-    private static final String POST_BUTTON_SELECTOR = "[data-testid=\"tweetButton\"], [data-testid=\"tweetButtonInline\"]";
-    private static final String FILE_INPUT_SELECTOR = "input[data-testid=\"fileInput\"]";
+    /*
+     * X rolls out compose-UI changes to some accounts before others, so the element
+     * lookups below try the long-standing data-testid first and then progressively
+     * more generic fallbacks. The order matters: the first selector that matches wins.
+     */
+    static final List<String> TEXTBOX_SELECTORS = List.of(
+            "div[data-testid^=\"tweetTextarea_\"]:not([data-testid$=\"_label\"])",
+            "[data-testid^=\"tweetTextarea_\"][contenteditable=\"true\"]",
+            "textarea[data-testid^=\"tweetTextarea_\"]",
+            "[role=\"dialog\"] [contenteditable=\"true\"][role=\"textbox\"]",
+            "[role=\"dialog\"] textarea",
+            "[role=\"dialog\"] [contenteditable=\"true\"]",
+            "[contenteditable=\"true\"][role=\"textbox\"]");
+    static final List<String> POST_BUTTON_SELECTORS = List.of(
+            "[data-testid=\"tweetButton\"]",
+            "[data-testid=\"tweetButtonInline\"]",
+            "[role=\"dialog\"] button[data-testid*=\"tweetButton\"]");
+    static final List<String> FILE_INPUT_SELECTORS = List.of(
+            "input[data-testid=\"fileInput\"]",
+            "[role=\"dialog\"] input[type=\"file\"]",
+            "input[type=\"file\"][accept*=\"image\"]",
+            "input[type=\"file\"]");
+
+    /** JS expression evaluating to the compose text box element, or null. */
+    private static final String FIND_TEXTBOX = firstMatchExpression(TEXTBOX_SELECTORS);
+    /** JS expression evaluating to the Post button element, or null. */
+    private static final String FIND_POST_BUTTON = firstMatchExpression(POST_BUTTON_SELECTORS);
+
+    /**
+     * Collects what the page looks like when the text box cannot be found: the URL,
+     * title and the attributes (never the text) of editable elements and of the
+     * data-testids in the compose dialog, so a changed X UI can be fixed from a log.
+     */
+    private static final String PAGE_DIAGNOSTICS_EXPRESSION =
+            "(function(){function d(e){return {tag:e.tagName.toLowerCase(),"
+                    + "testid:e.getAttribute('data-testid'),role:e.getAttribute('role'),"
+                    + "contenteditable:e.getAttribute('contenteditable'),"
+                    + "placeholder:e.getAttribute('placeholder')||e.getAttribute('aria-placeholder')};}"
+                    + "var editable=[].slice.call(document.querySelectorAll("
+                    + "'[contenteditable],textarea,[role=\"textbox\"],input[type=\"file\"]')).slice(0,20).map(d);"
+                    + "var dlg=document.querySelector('[role=\"dialog\"]');"
+                    + "var ids=[].slice.call((dlg||document).querySelectorAll('[data-testid]'))"
+                    + ".map(function(e){return e.tagName.toLowerCase()+'#'+e.getAttribute('data-testid');}).slice(0,80);"
+                    + "return JSON.stringify({url:location.href,title:document.title,"
+                    + "readyState:document.readyState,dialog:!!dlg,editable:editable,testids:ids});})()";
 
     private static final Duration STARTUP_TIMEOUT = Duration.ofSeconds(20);
-    private static final Duration COMPOSE_LOAD_TIMEOUT = Duration.ofSeconds(20);
+    private static final Duration COMPOSE_LOAD_TIMEOUT = Duration.ofSeconds(40);
     private static final Duration UPLOAD_TIMEOUT = Duration.ofSeconds(45);
     private static final Duration MANUAL_POST_TIMEOUT = Duration.ofMinutes(5);
     private static final Duration COMMAND_TIMEOUT = Duration.ofSeconds(15);
     private static final Duration POLL_INTERVAL = Duration.ofMillis(500);
 
     private Process browserProcess;
+    /** The last error a page evaluation hit, kept for the failure log (evaluations themselves swallow it). */
+    private String lastEvaluateError;
 
     public ClixService.PostResult post(String text, List<Path> imagePaths) {
         Path browser = ChromiumBrowserLocator.locate().orElse(null);
@@ -81,14 +125,26 @@ public class TwitterBrowserPostService {
         try (ChromiumCdpSession session = devTools.openSession("about:blank")) {
             session.send("Page.navigate", Map.of("url", COMPOSE_URL), COMMAND_TIMEOUT);
 
-            if (!waitUntil(session, COMPOSE_LOAD_TIMEOUT,
-                    "!!document.querySelector('" + TEXTAREA_SELECTOR + "')")) {
+            long composeStart = System.currentTimeMillis();
+            if (!waitUntil(session, COMPOSE_LOAD_TIMEOUT, "!!" + FIND_TEXTBOX)) {
+                String evaluateError = lastEvaluateError;
+                LOG.warning("Twitter compose text box not found after "
+                        + (System.currentTimeMillis() - composeStart) + " ms. Last evaluate error: "
+                        + evaluateError + " / Page: " + evaluateString(session, PAGE_DIAGNOSTICS_EXPRESSION));
                 return ClixService.PostResult.failed(
-                        "投稿画面を開けませんでした。Twitter に再ログインが必要な可能性があります。");
+                        "投稿画面の入力欄が見つかりませんでした。X の画面が変わったか、"
+                                + "Twitter に再ログインが必要な可能性があります。");
+            }
+            LOG.info("Twitter compose text box found after "
+                    + (System.currentTimeMillis() - composeStart) + " ms");
+            String matchedSelector = evaluateString(session, matchedSelectorExpression());
+            if (!TEXTBOX_SELECTORS.get(0).equals(matchedSelector)) {
+                LOG.info("Twitter compose text box matched fallback selector: " + matchedSelector
+                        + " / " + evaluateString(session, PAGE_DIAGNOSTICS_EXPRESSION));
             }
 
             boolean focused = evaluateBoolean(session,
-                    "(function(){var el=document.querySelector('" + TEXTAREA_SELECTOR + "');"
+                    "(function(){var el=" + FIND_TEXTBOX + ";"
                             + "if(el){el.focus();return true;}return false;})()");
             if (!focused) {
                 return ClixService.PostResult.failed("投稿本文の入力欄を操作できませんでした。");
@@ -97,12 +153,16 @@ public class TwitterBrowserPostService {
             // only inserts at the caret, so without clearing first, leftover text from
             // a previous attempt gets stuck together with the new text.
             evaluateBoolean(session,
-                    "(function(){var el=document.querySelector('" + TEXTAREA_SELECTOR + "');"
+                    "(function(){var el=" + FIND_TEXTBOX + ";"
                             + "if(!el){return false;}el.focus();"
-                            + "document.execCommand('selectAll',false,null);"
+                            + "if(typeof el.select==='function'){el.select();}"
+                            + "else{document.execCommand('selectAll',false,null);}"
                             + "document.execCommand('delete',false,null);"
                             + "return true;})()");
-            insertComposeText(session, text);
+            boolean plainTextarea = evaluateBoolean(session,
+                    "(function(){var el=" + FIND_TEXTBOX + ";"
+                            + "return !!el && el.tagName==='TEXTAREA';})()");
+            insertComposeText(session, text, plainTextarea);
 
             if (imagePaths != null && !imagePaths.isEmpty()) {
                 if (!attachImages(session, imagePaths)) {
@@ -127,9 +187,11 @@ public class TwitterBrowserPostService {
      */
     private ClixService.PostResult waitForManualPost(ChromiumCdpSession session) throws Exception {
         String confirmExpression =
-                "(function(){var el=document.querySelector('" + TEXTAREA_SELECTOR + "');"
+                "(function(){var el=" + FIND_TEXTBOX + ";"
                         + "var toast=document.querySelector('[data-testid=\"toast\"]');"
-                        + "return !!toast || !el || (el.innerText||'').trim().length===0;})()";
+                        + "if(!!toast || !el){return true;}"
+                        + "var v=el.tagName==='TEXTAREA'?el.value:el.innerText;"
+                        + "return (v||'').trim().length===0;})()";
 
         long deadline = System.currentTimeMillis() + MANUAL_POST_TIMEOUT.toMillis();
         while (System.currentTimeMillis() < deadline) {
@@ -164,12 +226,21 @@ public class TwitterBrowserPostService {
      * between them, since that is what a genuine keystroke does and is least
      * likely to diverge from Draft.js's own model, even if the box does not
      * always re-render every line while composing.
+     *
+     * A plain {@code <textarea>} (which some X compose UIs use instead) keeps the
+     * line breaks of a single insertion and does not turn a bare Enter keydown
+     * into a newline, so there the whole text is inserted at once.
      */
-    private void insertComposeText(ChromiumCdpSession session, String text) throws Exception {
+    private void insertComposeText(ChromiumCdpSession session, String text, boolean plainTextarea)
+            throws Exception {
         if (text == null || text.isEmpty()) {
             return;
         }
         String normalized = text.replace("\r\n", "\n").replace('\r', '\n');
+        if (plainTextarea) {
+            session.send("Input.insertText", Map.of("text", normalized), COMMAND_TIMEOUT);
+            return;
+        }
         String[] lines = normalized.split("\n", -1);
         for (int i = 0; i < lines.length; i++) {
             if (i > 0) {
@@ -207,10 +278,21 @@ public class TwitterBrowserPostService {
         if (rootNodeId == 0) {
             return false;
         }
-        JsonNode queryResult = session.send("DOM.querySelector",
-                Map.of("nodeId", rootNodeId, "selector", FILE_INPUT_SELECTOR), COMMAND_TIMEOUT);
-        int fileInputNodeId = queryResult.path("nodeId").asInt(0);
+        int fileInputNodeId = 0;
+        for (String selector : FILE_INPUT_SELECTORS) {
+            JsonNode queryResult = session.send("DOM.querySelector",
+                    Map.of("nodeId", rootNodeId, "selector", selector), COMMAND_TIMEOUT);
+            fileInputNodeId = queryResult.path("nodeId").asInt(0);
+            if (fileInputNodeId != 0) {
+                if (!selector.equals(FILE_INPUT_SELECTORS.get(0))) {
+                    LOG.info("Twitter image input matched fallback selector: " + selector);
+                }
+                break;
+            }
+        }
         if (fileInputNodeId == 0) {
+            LOG.warning("Twitter image input not found. Page: "
+                    + evaluateString(session, PAGE_DIAGNOSTICS_EXPRESSION));
             return false;
         }
 
@@ -230,28 +312,65 @@ public class TwitterBrowserPostService {
      * away instead of surfacing as an unexplained {@link #UPLOAD_TIMEOUT} timeout that
      * looks like a character-limit problem.
      *
+     * If no Post button can be found at all (a changed X UI), the wait is not treated
+     * as a failure: the images are attached and the user can judge the upload themselves.
+     *
      * @return {@code null} on success, otherwise a failure message to report
      */
     private String waitForUploadToFinish(ChromiumCdpSession session) throws Exception {
         String toastTextExpression =
                 "(function(){var t=document.querySelector('[data-testid=\"toast\"]');"
                         + "return t ? (t.innerText||'').trim() : '';})()";
-        String uploadDoneExpression =
-                "(function(){var b=document.querySelector('" + POST_BUTTON_SELECTOR + "');"
-                        + "return !!b && b.getAttribute('aria-disabled')!=='true';})()";
+        String buttonStateExpression =
+                "(function(){var b=" + FIND_POST_BUTTON + ";"
+                        + "if(!b){return 'none';}"
+                        + "return (b.getAttribute('aria-disabled')==='true'||b.disabled)?'disabled':'enabled';})()";
 
+        boolean buttonSeen = false;
         long deadline = System.currentTimeMillis() + UPLOAD_TIMEOUT.toMillis();
         while (System.currentTimeMillis() < deadline) {
             String toastText = evaluateString(session, toastTextExpression);
             if (toastText != null && !toastText.isBlank()) {
                 return "画像のアップロードに失敗しました: " + toastText;
             }
-            if (evaluateBoolean(session, uploadDoneExpression)) {
+            String state = evaluateString(session, buttonStateExpression);
+            if ("enabled".equals(state)) {
                 return null;
+            }
+            if ("disabled".equals(state)) {
+                buttonSeen = true;
             }
             Thread.sleep(POLL_INTERVAL.toMillis());
         }
+        if (!buttonSeen) {
+            LOG.warning("Twitter post button not found; leaving the upload check to the user. Page: "
+                    + evaluateString(session, PAGE_DIAGNOSTICS_EXPRESSION));
+            return null;
+        }
         return "画像のアップロード完了を確認できませんでした。";
+    }
+
+    /**
+     * Builds a JS expression that returns the first element matching one of
+     * {@code selectors}, tried in order (a single comma-joined selector would
+     * instead return whichever match comes first in document order).
+     */
+    static String firstMatchExpression(List<String> selectors) {
+        StringBuilder js = new StringBuilder("(function(){var s=[");
+        for (int i = 0; i < selectors.size(); i++) {
+            if (i > 0) {
+                js.append(',');
+            }
+            js.append('\'').append(selectors.get(i).replace("\\", "\\\\").replace("'", "\\'")).append('\'');
+        }
+        js.append("];for(var i=0;i<s.length;i++){var e=document.querySelector(s[i]);if(e){return e;}}return null;})()");
+        return js.toString();
+    }
+
+    /** JS expression returning the first {@link #TEXTBOX_SELECTORS} entry that matches, or null. */
+    private static String matchedSelectorExpression() {
+        return firstMatchExpression(TEXTBOX_SELECTORS)
+                .replace("if(e){return e;}", "if(e){return s[i];}");
     }
 
     private String evaluateString(ChromiumCdpSession session, String expression) throws Exception {
@@ -259,8 +378,10 @@ public class TwitterBrowserPostService {
             JsonNode result = session.send("Runtime.evaluate",
                     Map.of("expression", expression, "returnByValue", true), COMMAND_TIMEOUT);
             JsonNode value = result.path("result").path("value");
+            recordEvaluateError(result);
             return value.isTextual() ? value.asText() : null;
         } catch (Exception e) {
+            lastEvaluateError = e.toString();
             return null;
         }
     }
@@ -281,9 +402,19 @@ public class TwitterBrowserPostService {
         try {
             JsonNode result = session.send("Runtime.evaluate",
                     Map.of("expression", expression, "returnByValue", true), COMMAND_TIMEOUT);
+            recordEvaluateError(result);
             return result.path("result").path("value").asBoolean(false);
         } catch (Exception e) {
+            lastEvaluateError = e.toString();
             return false;
+        }
+    }
+
+    /** Keeps a script error the page reported (Runtime.evaluate succeeds but carries exceptionDetails). */
+    private void recordEvaluateError(JsonNode result) {
+        JsonNode details = result.path("exceptionDetails");
+        if (!details.isMissingNode()) {
+            lastEvaluateError = details.path("exception").path("description").asText(details.toString());
         }
     }
 

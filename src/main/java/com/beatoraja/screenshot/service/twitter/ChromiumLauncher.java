@@ -13,7 +13,7 @@ final class ChromiumLauncher {
 
     /**
      * The shared command line: the browser, the profile folder, and flags that keep first-run
-     * pages, sync and pop-ups out of the way. {@code visibleToUser} also hides the
+     * pages, sync, the restore-pages bubble and pop-ups out of the way. {@code visibleToUser} also hides the
      * "controlled by automated software" signal from pages, for windows the user works in.
      */
     static List<String> command(Path browser, Path profileDir, boolean visibleToUser) {
@@ -24,6 +24,9 @@ final class ChromiumLauncher {
         command.add("--no-default-browser-check");
         command.add("--disable-sync");
         command.add("--disable-features=ChromeWhatsNewUI,TranslateUI");
+        // The app ends the browser by killing it, so Chrome would otherwise offer to
+        // "restore pages" on every next launch.
+        command.add("--hide-crash-restore-bubble");
         if (visibleToUser) {
             command.add("--disable-blink-features=AutomationControlled");
         }

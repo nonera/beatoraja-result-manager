@@ -1,5 +1,6 @@
 package com.beatoraja.screenshot.service.twitter;
 
+import com.beatoraja.screenshot.util.AppLogging;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 
@@ -12,12 +13,15 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.logging.Logger;
 
 public class ChromiumDevToolsClient {
 
+    private static final Logger LOG = AppLogging.get(ChromiumDevToolsClient.class);
     private static final ObjectMapper MAPPER = new ObjectMapper();
     private static final List<String> COOKIE_URLS = List.of("https://x.com", "https://twitter.com");
     private static final Duration HTTP_TIMEOUT = Duration.ofSeconds(8);
@@ -140,6 +144,41 @@ public class ChromiumDevToolsClient {
                 || normalized.endsWith(".twitter.com");
     }
 
+    /**
+     * Picks the tab to drive from a {@code /json/list} answer: a page already showing
+     * {@code url} if there is one, otherwise the first page. Preferring the URL matters
+     * when the profile opens more than one tab (a restored or start-up page), where the
+     * first page may not be the one that was just opened. Logs the pages seen when there
+     * is more than one, so a wrong pick can be traced.
+     *
+     * @return the chosen page's WebSocket URL, or {@code null} if there is no page
+     */
+    static String choosePageTarget(JsonNode targets, String url) {
+        List<JsonNode> pages = new ArrayList<>();
+        for (JsonNode target : targets) {
+            String webSocketUrl = target.path("webSocketDebuggerUrl").asText("");
+            if ("page".equals(target.path("type").asText("")) && !webSocketUrl.isBlank()) {
+                pages.add(target);
+            }
+        }
+        if (pages.isEmpty()) {
+            return null;
+        }
+        if (pages.size() > 1) {
+            List<String> urls = new ArrayList<>();
+            for (JsonNode page : pages) {
+                urls.add(page.path("url").asText(""));
+            }
+            LOG.info("Browser has " + pages.size() + " tabs; looking for " + url + " among " + urls);
+        }
+        for (JsonNode page : pages) {
+            if (url != null && url.equals(page.path("url").asText(""))) {
+                return page.path("webSocketDebuggerUrl").asText();
+            }
+        }
+        return pages.get(0).path("webSocketDebuggerUrl").asText();
+    }
+
     private String findOrCreatePage(String url) throws IOException, InterruptedException {
         HttpRequest listRequest = HttpRequest.newBuilder()
                 .uri(URI.create("http://127.0.0.1:" + debugPort + "/json/list"))
@@ -148,14 +187,9 @@ public class ChromiumDevToolsClient {
                 .build();
         HttpResponse<String> listResponse = httpClient.send(listRequest, HttpResponse.BodyHandlers.ofString());
         if (listResponse.statusCode() < 400) {
-            for (JsonNode target : MAPPER.readTree(listResponse.body())) {
-                if (!"page".equals(target.path("type").asText(""))) {
-                    continue;
-                }
-                String webSocketUrl = target.path("webSocketDebuggerUrl").asText(null);
-                if (webSocketUrl != null && !webSocketUrl.isBlank()) {
-                    return webSocketUrl;
-                }
+            String chosen = choosePageTarget(MAPPER.readTree(listResponse.body()), url);
+            if (chosen != null) {
+                return chosen;
             }
         }
 
